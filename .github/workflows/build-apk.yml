@@ -129,6 +129,7 @@ jobs:
               static class Line {
                   final long start, end;
                   String text;
+                  String who = "";
                   Line(long start, long end, String text) { this.start = start; this.end = end; this.text = text; }
               }
 
@@ -201,7 +202,7 @@ jobs:
               private static final String PROMPT =
                       "Listen to the speech in this video and translate it into natural, spoken Tamil for dubbing. "
                       + "Return only a JSON array. Each item is {\"s\": start time in seconds, \"e\": end time in seconds, "
-                      + "\"t\": the Tamil line in Tamil script}. Times are numbers counted from the start of the video. "
+                      + "\"t\": the Tamil line in Tamil script, \"g\": the speaker, \"m\" for a man, \"f\" for a woman, \"c\" for a child}. Times are numbers counted from the start of the video. "
                       + "Keep each line under about 8 seconds and short enough to be spoken in that time. "
                       + "Cover the whole video. Skip music and silence.";
 
@@ -320,7 +321,9 @@ jobs:
                   List<Subs.Line> lines = new ArrayList<>();
                   for (int i = 0; i < items.length(); i++) {
                       JSONObject o = items.getJSONObject(i);
-                      lines.add(new Subs.Line((long) (o.getDouble("s") * 1000), (long) (o.getDouble("e") * 1000), o.getString("t")));
+                      Subs.Line line = new Subs.Line((long) (o.getDouble("s") * 1000), (long) (o.getDouble("e") * 1000), o.getString("t"));
+                      line.who = o.optString("g", "");
+                      lines.add(line);
                   }
                   Subs.sort(lines);
                   return lines;
@@ -380,7 +383,8 @@ jobs:
               private final Handler ui = new Handler(Looper.getMainLooper());
               private SharedPreferences prefs;
               private EditText keyBox, modelBox, linkBox;
-              private Spinner langBox;
+              private Spinner langBox, maleBox, femaleBox;
+              private final java.util.List<android.speech.tts.Voice> taVoices = new java.util.ArrayList<>();
               private Button startButton, subsButton;
               private TextView status, caption;
               private FrameLayout stage;
@@ -425,6 +429,14 @@ jobs:
                   langBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, LANG_NAMES));
                   form.addView(langBox);
 
+                  text(form, "Aan kural (Tamil voice)");
+                  maleBox = new Spinner(this);
+                  form.addView(maleBox);
+                  text(form, "Pen / kuzhandhai kural");
+                  femaleBox = new Spinner(this);
+                  form.addView(femaleBox);
+                  fillVoices();
+
                   startButton = button(form, "2. Tamil-la paaru", v -> start());
                   button(form, "Tamil voice settings", v -> openVoiceSettings());
 
@@ -449,7 +461,10 @@ jobs:
                       status.setText("Munnadi crash aachu:\n" + crash.substring(0, Math.min(1200, crash.length())));
                   }
 
-                  tts = new TextToSpeech(this, code -> ui.post(() -> ttsReady = code == TextToSpeech.SUCCESS));
+                  tts = new TextToSpeech(this, code -> ui.post(() -> {
+                      ttsReady = code == TextToSpeech.SUCCESS;
+                      if (ttsReady) loadVoices();
+                  }));
                   ui.post(this::tickFile);
               }
 
@@ -499,6 +514,32 @@ jobs:
                   }
               }
 
+              private void fillVoices() {
+                  java.util.List<String> names = new java.util.ArrayList<>();
+                  names.add("Default");
+                  for (int i = 0; i < taVoices.size(); i++) names.add("Voice " + (i + 1));
+                  maleBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+                  femaleBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+                  int mv = prefs.getInt("mv", taVoices.size() >= 2 ? 2 : 0);
+                  int fv = prefs.getInt("fv", taVoices.size() >= 1 ? 1 : 0);
+                  if (mv < names.size()) maleBox.setSelection(mv);
+                  if (fv < names.size()) femaleBox.setSelection(fv);
+              }
+
+              private void loadVoices() {
+                  try {
+                      taVoices.clear();
+                      java.util.Set<android.speech.tts.Voice> all = tts.getVoices();
+                      if (all != null) {
+                          for (android.speech.tts.Voice v : all) {
+                              if ("ta".equals(v.getLocale().getLanguage())) taVoices.add(v);
+                          }
+                      }
+                      java.util.Collections.sort(taVoices, (a, b) -> a.getName().compareTo(b.getName()));
+                  } catch (Throwable ignored) { }
+                  fillVoices();
+              }
+
               private void openVoiceSettings() {
                   try {
                       startActivity(new Intent("com.android.settings.TTS_SETTINGS"));
@@ -519,7 +560,8 @@ jobs:
                   String youtube = Subs.youtubeId(link);
                   Uri picked = videoUri, subs = key.isEmpty() ? subsUri : null; // key irundha subtitle-a ignore pannum
                   String lang = LANG_CODES[langBox.getSelectedItemPosition()];
-                  prefs.edit().putString("key", key).putString("model", model).apply();
+                  prefs.edit().putString("key", key).putString("model", model)
+                          .putInt("mv", maleBox.getSelectedItemPosition()).putInt("fv", femaleBox.getSelectedItemPosition()).apply();
 
                   if (link.isEmpty() && picked == null) { status.setText("Mudhalla video select pannunga"); return; }
                   if (!link.isEmpty() && youtube == null && !link.startsWith("https://")) {
@@ -691,6 +733,14 @@ jobs:
                   // Tamil speech is often longer than the original, so speed up to fit the slot.
                   float seconds = Math.max(1f, (line.end - line.start) / 1000f);
                   tts.setSpeechRate(Math.min(1.8f, Math.max(1f, line.text.length() / (seconds * 13f))));
+                  boolean man = "m".equals(line.who), known = man || "f".equals(line.who) || "c".equals(line.who);
+                  int pick = !known ? 0 : (man ? maleBox : femaleBox).getSelectedItemPosition();
+                  if (pick > 0 && pick <= taVoices.size()) tts.setVoice(taVoices.get(pick - 1));
+                  boolean twoVoices = maleBox.getSelectedItemPosition() > 0 && femaleBox.getSelectedItemPosition() > 0
+                          && maleBox.getSelectedItemPosition() != femaleBox.getSelectedItemPosition();
+                  // Two different voices: only the child needs a pitch change. One voice: change pitch for everyone.
+                  tts.setPitch("c".equals(line.who) ? (twoVoices ? 1.4f : 1.6f)
+                          : twoVoices ? 1f : "f".equals(line.who) ? 1.2f : man ? 0.8f : 1f);
                   tts.speak(line.text, TextToSpeech.QUEUE_FLUSH, null, "line" + now);
               }
 

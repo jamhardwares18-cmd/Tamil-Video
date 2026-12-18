@@ -504,7 +504,7 @@ jobs:
                   String key = keyBox.getText().toString().trim();
                   String model = modelBox.getText().toString().trim();
                   String youtube = Subs.youtubeId(link);
-                  Uri picked = videoUri, subs = subsUri;
+                  Uri picked = videoUri, subs = key.isEmpty() ? subsUri : null; // key irundha subtitle-a ignore pannum
                   String lang = LANG_CODES[langBox.getSelectedItemPosition()];
                   prefs.edit().putString("key", key).putString("model", model).apply();
 
@@ -587,7 +587,15 @@ jobs:
               private List<Subs.Line> fromSubtitles(Uri uri, String lang) throws Exception {
                   List<Subs.Line> result;
                   try (InputStream in = getContentResolver().openInputStream(uri)) {
-                      result = Subs.parse(new String(Gemini.readAll(in), "UTF-8"));
+                      java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+                      byte[] chunk = new byte[16384];
+                      for (int n; (n = in.read(chunk)) > 0; ) {
+                          buf.write(chunk, 0, n);
+                          if (buf.size() > 3_000_000) {
+                              throw new IOException("Idhu subtitle file illa (romba perusu). .srt / .vtt file select pannunga");
+                          }
+                      }
+                      result = Subs.parse(buf.toString("UTF-8"));
                   }
                   if (lang.equals("ta") || result.isEmpty()) return result;
                   Translator translator = Translation.getClient(new TranslatorOptions.Builder()

@@ -432,9 +432,11 @@ jobs:
                   text(form, "Aan kural (Tamil voice)");
                   maleBox = new Spinner(this);
                   form.addView(maleBox);
+                  button(form, "Kettu paaru (aan)", v -> testVoice(maleBox));
                   text(form, "Pen / kuzhandhai kural");
                   femaleBox = new Spinner(this);
                   form.addView(femaleBox);
+                  button(form, "Kettu paaru (pen)", v -> testVoice(femaleBox));
                   fillVoices();
 
                   startButton = button(form, "2. Tamil-la paaru", v -> start());
@@ -517,7 +519,10 @@ jobs:
               private void fillVoices() {
                   java.util.List<String> names = new java.util.ArrayList<>();
                   names.add("Default");
-                  for (int i = 0; i < taVoices.size(); i++) names.add("Voice " + (i + 1));
+                  for (int i = 0; i < taVoices.size(); i++) {
+                      String id = baseName(taVoices.get(i));
+                      names.add("Voice " + (i + 1) + " (" + id.substring(id.lastIndexOf('-') + 1) + ")");
+                  }
                   maleBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
                   femaleBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
                   int mv = prefs.getInt("mv", taVoices.size() >= 2 ? 2 : 0);
@@ -535,9 +540,33 @@ jobs:
                               if ("ta".equals(v.getLocale().getLanguage())) taVoices.add(v);
                           }
                       }
-                      java.util.Collections.sort(taVoices, (a, b) -> a.getName().compareTo(b.getName()));
+                      // The same voice often appears twice (offline and online). Keep one, prefer offline.
+                      java.util.Map<String, android.speech.tts.Voice> unique = new java.util.TreeMap<>();
+                      for (android.speech.tts.Voice v : taVoices) {
+                          android.speech.tts.Voice old = unique.get(baseName(v));
+                          if (old == null || (old.isNetworkConnectionRequired() && !v.isNetworkConnectionRequired())) {
+                              unique.put(baseName(v), v);
+                          }
+                      }
+                      taVoices.clear();
+                      taVoices.addAll(unique.values());
                   } catch (Throwable ignored) { }
                   fillVoices();
+              }
+
+              private static String baseName(android.speech.tts.Voice v) {
+                  return v.getName().replaceAll("-(local|network)$", "");
+              }
+
+              private void testVoice(Spinner box) {
+                  if (!ttsReady) return;
+                  tts.stop();
+                  tts.setLanguage(new Locale("ta", "IN"));
+                  int pick = box.getSelectedItemPosition();
+                  if (pick > 0 && pick <= taVoices.size()) tts.setVoice(taVoices.get(pick - 1));
+                  tts.setPitch(1f);
+                  tts.setSpeechRate(1f);
+                  tts.speak("\u0BB5\u0BA3\u0B95\u0BCD\u0B95\u0BAE\u0BCD, \u0B87\u0BA4\u0BC1 \u0B92\u0BB0\u0BC1 \u0B9A\u0BCB\u0BA4\u0BA9\u0BC8.", TextToSpeech.QUEUE_FLUSH, null, "test");
               }
 
               private void openVoiceSettings() {

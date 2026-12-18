@@ -1,0 +1,778 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+
+      - name: Write the app source
+        run: |
+          mkdir -p app/src/main/java/com/tamildub/app
+
+          cat > settings.gradle <<'END_OF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TamilDub"
+          include ':app'
+          END_OF_FILE
+
+          cat > build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          END_OF_FILE
+
+          cat > gradle.properties <<'END_OF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          END_OF_FILE
+
+          cat > app/build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' }
+
+          def buildNo = (System.getenv('BUILD_NO') ?: '1').toInteger()
+
+          android {
+              namespace 'com.tamildub.app'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.tamildub.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode buildNo
+                  versionName "1.${buildNo}"
+              }
+              signingConfigs {
+                  fixed {
+                      storeFile rootProject.file('release.p12')
+                      storeType 'pkcs12'
+                      storePassword 'tamildub123'
+                      keyAlias 'tamildub'
+                      keyPassword 'tamildub123'
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.fixed
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { checkReleaseBuilds false }
+          }
+
+          dependencies {
+              implementation 'com.google.mlkit:translate:17.0.3'
+          }
+          END_OF_FILE
+
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Tamil Dub"
+                  android:icon="@android:drawable/ic_media_play"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_OF_FILE
+
+          cat > app/src/main/java/com/tamildub/app/Subs.java <<'END_OF_FILE'
+          package com.tamildub.app;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** One spoken line, plus SRT/VTT and YouTube link parsing. */
+          class Subs {
+              static class Line {
+                  final long start, end;
+                  String text;
+                  Line(long start, long end, String text) { this.start = start; this.end = end; this.text = text; }
+              }
+
+              private static final Pattern TIME = Pattern.compile(
+                      "(?:(\\d+):)?(\\d{1,2}):(\\d{2})[,.](\\d{1,3})\\s*-->\\s*(?:(\\d+):)?(\\d{1,2}):(\\d{2})[,.](\\d{1,3})");
+
+              private static long ms(String h, String m, String s, String f) {
+                  while (f.length() < 3) f += "0";
+                  return ((h == null ? 0 : Long.parseLong(h)) * 3600 + Long.parseLong(m) * 60 + Long.parseLong(s)) * 1000
+                          + Long.parseLong(f);
+              }
+
+              static List<Line> parse(String file) {
+                  List<Line> out = new ArrayList<>();
+                  String clean = file.replace("\uFEFF", "").replace("\r\n", "\n").replace('\r', '\n');
+                  for (String block : clean.split("\n[ \t]*\n")) {
+                      String[] rows = block.split("\n");
+                      for (int i = 0; i < rows.length; i++) {
+                          Matcher m = TIME.matcher(rows[i]);
+                          if (!m.find()) continue;
+                          StringBuilder text = new StringBuilder();
+                          for (int j = i + 1; j < rows.length; j++) text.append(rows[j]).append(' ');
+                          String t = text.toString().replaceAll("<[^>]*>|\\{[^}]*\\}", "").trim();
+                          if (!t.isEmpty()) {
+                              out.add(new Line(ms(m.group(1), m.group(2), m.group(3), m.group(4)),
+                                      ms(m.group(5), m.group(6), m.group(7), m.group(8)), t));
+                          }
+                          break;
+                      }
+                  }
+                  sort(out);
+                  return out;
+              }
+
+              static void sort(List<Line> lines) {
+                  Collections.sort(lines, (a, b) -> Long.compare(a.start, b.start));
+              }
+
+              static String youtubeId(String url) {
+                  Matcher m = Pattern.compile(
+                          "(?:youtube\\.com/(?:watch\\?(?:[^#\\s]*&)?v=|shorts/|live/|embed/)|youtu\\.be/)([A-Za-z0-9_-]{11})")
+                          .matcher(url);
+                  return m.find() ? m.group(1) : null;
+              }
+          }
+          END_OF_FILE
+
+          cat > app/src/main/java/com/tamildub/app/Gemini.java <<'END_OF_FILE'
+          package com.tamildub.app;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Gemini REST calls: upload a video and get timed Tamil dialogue back. */
+          class Gemini {
+              interface Status { void show(String message); }
+
+              private static final String HOST = "https://generativelanguage.googleapis.com";
+              private static final String PROMPT =
+                      "Listen to the speech in this video and translate it into natural, spoken Tamil for dubbing. "
+                      + "Return only a JSON array. Each item is {\"s\": start time in seconds, \"e\": end time in seconds, "
+                      + "\"t\": the Tamil line in Tamil script}. Times are numbers counted from the start of the video. "
+                      + "Keep each line under about 8 seconds and short enough to be spoken in that time. "
+                      + "Cover the whole video. Skip music and silence.";
+
+              private final String key, model;
+
+              Gemini(String key, String model) { this.key = key; this.model = model; }
+
+              static byte[] readAll(InputStream in) throws IOException {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[65536];
+                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                  return out.toByteArray();
+              }
+
+              private HttpURLConnection open(String url, String method) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setRequestMethod(method);
+                  c.setConnectTimeout(30000);
+                  c.setReadTimeout(600000);
+                  c.setRequestProperty("x-goog-api-key", key);
+                  return c;
+              }
+
+              private static String body(HttpURLConnection c) throws Exception {
+                  int code = c.getResponseCode();
+                  InputStream in = code < 300 ? c.getInputStream() : c.getErrorStream();
+                  String text = in == null ? "" : new String(readAll(in), "UTF-8");
+                  if (code >= 300) {
+                      String why = text;
+                      try { why = new JSONObject(text).getJSONObject("error").getString("message"); } catch (Exception ignored) { }
+                      throw new IOException("Gemini " + code + ": " + why);
+                  }
+                  return text;
+              }
+
+              private static void send(HttpURLConnection c, JSONObject json) throws IOException {
+                  c.setDoOutput(true);
+                  c.setRequestProperty("Content-Type", "application/json");
+                  try (OutputStream o = c.getOutputStream()) { o.write(json.toString().getBytes("UTF-8")); }
+              }
+
+              List<Subs.Line> fromFile(File video, String mime, Status status) throws Exception {
+                  status.show("Video upload aaguthu...");
+                  HttpURLConnection start = open(HOST + "/upload/v1beta/files", "POST");
+                  start.setRequestProperty("X-Goog-Upload-Protocol", "resumable");
+                  start.setRequestProperty("X-Goog-Upload-Command", "start");
+                  start.setRequestProperty("X-Goog-Upload-Header-Content-Length", String.valueOf(video.length()));
+                  start.setRequestProperty("X-Goog-Upload-Header-Content-Type", mime);
+                  send(start, new JSONObject().put("file", new JSONObject().put("display_name", "video")));
+                  body(start);
+                  String uploadUrl = start.getHeaderField("x-goog-upload-url");
+                  if (uploadUrl == null) throw new IOException("Upload URL kidaikkala");
+
+                  HttpURLConnection up = open(uploadUrl, "POST");
+                  up.setDoOutput(true);
+                  up.setFixedLengthStreamingMode(video.length());
+                  up.setRequestProperty("X-Goog-Upload-Offset", "0");
+                  up.setRequestProperty("X-Goog-Upload-Command", "upload, finalize");
+                  try (InputStream in = new FileInputStream(video); OutputStream o = up.getOutputStream()) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                  }
+                  JSONObject file = new JSONObject(body(up)).getJSONObject("file");
+                  String name = file.getString("name");
+                  try {
+                      for (int i = 0; "PROCESSING".equals(file.optString("state")) && i < 120; i++) {
+                          status.show("Google video-va process pannuthu...");
+                          Thread.sleep(5000);
+                          file = new JSONObject(body(open(HOST + "/v1beta/" + name, "GET")));
+                      }
+                      if (!"ACTIVE".equals(file.optString("state"))) throw new IOException("Video process aagala");
+                      return translate(new JSONObject().put("file_uri", file.getString("uri")).put("mime_type", mime), status);
+                  } finally {
+                      try { body(open(HOST + "/v1beta/" + name, "DELETE")); } catch (Exception ignored) { }
+                  }
+              }
+
+              List<Subs.Line> fromYoutube(String id, Status status) throws Exception {
+                  return translate(new JSONObject().put("file_uri", "https://www.youtube.com/watch?v=" + id), status);
+              }
+
+              private List<Subs.Line> translate(JSONObject fileData, Status status) throws Exception {
+                  status.show("Tamil-la translate aaguthu... (konjam neram aagum)");
+                  JSONArray parts = new JSONArray()
+                          .put(new JSONObject().put("file_data", fileData))
+                          .put(new JSONObject().put("text", PROMPT));
+                  JSONObject request = new JSONObject()
+                          .put("contents", new JSONArray().put(new JSONObject().put("parts", parts)))
+                          .put("generationConfig", new JSONObject().put("responseMimeType", "application/json"));
+                  HttpURLConnection c = open(HOST + "/v1beta/models/" + model + ":generateContent", "POST");
+                  send(c, request);
+                  JSONObject candidate = new JSONObject(body(c)).getJSONArray("candidates").getJSONObject(0);
+                  if ("MAX_TOKENS".equals(candidate.optString("finishReason"))) {
+                      throw new IOException("Video romba perusu. Chinna video try pannunga.");
+                  }
+                  JSONArray answer = candidate.getJSONObject("content").getJSONArray("parts");
+                  StringBuilder text = new StringBuilder();
+                  for (int i = 0; i < answer.length(); i++) {
+                      JSONObject p = answer.getJSONObject(i);
+                      if (!p.optBoolean("thought")) text.append(p.optString("text"));
+                  }
+                  JSONArray items = new JSONArray(text.substring(text.indexOf("["), text.lastIndexOf("]") + 1));
+                  List<Subs.Line> lines = new ArrayList<>();
+                  for (int i = 0; i < items.length(); i++) {
+                      JSONObject o = items.getJSONObject(i);
+                      lines.add(new Subs.Line((long) (o.getDouble("s") * 1000), (long) (o.getDouble("e") * 1000), o.getString("t")));
+                  }
+                  Subs.sort(lines);
+                  return lines;
+              }
+          }
+          END_OF_FILE
+
+          cat > app/src/main/java/com/tamildub/app/MainActivity.java <<'END_OF_FILE'
+          package com.tamildub.app;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.speech.tts.TextToSpeech;
+          import android.text.InputType;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.MediaController;
+          import android.widget.ScrollView;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+          import android.widget.VideoView;
+
+          import com.google.android.gms.tasks.Tasks;
+          import com.google.mlkit.nl.translate.Translation;
+          import com.google.mlkit.nl.translate.Translator;
+          import com.google.mlkit.nl.translate.TranslatorOptions;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+              private static final int PICK_VIDEO = 1, PICK_SUBS = 2;
+              private static final String[] LANG_NAMES = {"English", "Hindi", "Telugu", "Kannada", "Japanese",
+                      "Korean", "Chinese", "Spanish", "French", "German", "Arabic", "Russian", "Tamil (translate vendam)"};
+              private static final String[] LANG_CODES = {"en", "hi", "te", "kn", "ja", "ko", "zh", "es", "fr", "de", "ar", "ru", "ta"};
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private SharedPreferences prefs;
+              private EditText keyBox, modelBox, linkBox;
+              private Spinner langBox;
+              private Button startButton, subsButton;
+              private TextView status, caption;
+              private FrameLayout stage;
+              private VideoView videoView;
+              private WebView webView;
+              private TextToSpeech tts;
+              private boolean ttsReady, busy, visible;
+              private Uri videoUri, subsUri;
+              private List<Subs.Line> lines;
+              private int spoken = -1;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  prefs = getSharedPreferences("settings", MODE_PRIVATE);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  stage = new FrameLayout(this);
+                  stage.setBackgroundColor(0xFF000000);
+                  int height = (int) (230 * getResources().getDisplayMetrics().density);
+                  root.addView(stage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height));
+
+                  LinearLayout form = new LinearLayout(this);
+                  form.setOrientation(LinearLayout.VERTICAL);
+                  int pad = (int) (16 * getResources().getDisplayMetrics().density);
+                  form.setPadding(pad, pad, pad, pad);
+                  caption = text(form, "");
+                  caption.setTextSize(18);
+                  status = text(form, "Video select pannunga");
+
+                  button(form, "1. Phone video select pannu", v -> pick(PICK_VIDEO));
+                  linkBox = box(form, "Illa: YouTube / mp4 link paste pannunga", "", InputType.TYPE_TEXT_VARIATION_URI);
+                  keyBox = box(form, "Gemini API key (optional)", prefs.getString("key", ""), InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  modelBox = box(form, "Gemini model", prefs.getString("model", "gemini-flash-latest"), 0);
+
+                  text(form, "Key illana: subtitle file (.srt / .vtt) venum");
+                  subsButton = button(form, "Subtitle file select pannu", v -> pick(PICK_SUBS));
+                  text(form, "Subtitle language");
+                  langBox = new Spinner(this);
+                  langBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, LANG_NAMES));
+                  form.addView(langBox);
+
+                  startButton = button(form, "2. Tamil-la paaru", v -> start());
+                  button(form, "Tamil voice settings", v -> openVoiceSettings());
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(form);
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                  setContentView(root);
+
+                  Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                      try {
+                          java.io.StringWriter w = new java.io.StringWriter();
+                          e.printStackTrace(new java.io.PrintWriter(w));
+                          prefs.edit().putString("crash", w.toString()).commit();
+                      } catch (Throwable ignored) { }
+                      if (old != null) old.uncaughtException(t, e);
+                  });
+                  String crash = prefs.getString("crash", null);
+                  if (crash != null) {
+                      prefs.edit().remove("crash").apply();
+                      status.setTextIsSelectable(true);
+                      status.setText("Munnadi crash aachu:\n" + crash.substring(0, Math.min(1200, crash.length())));
+                  }
+
+                  tts = new TextToSpeech(this, code -> ui.post(() -> ttsReady = code == TextToSpeech.SUCCESS));
+                  ui.post(this::tickFile);
+              }
+
+              private TextView text(LinearLayout parent, String value) {
+                  TextView t = new TextView(this);
+                  t.setText(value);
+                  parent.addView(t);
+                  return t;
+              }
+
+              private Button button(LinearLayout parent, String label, View.OnClickListener action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(action);
+                  parent.addView(b);
+                  return b;
+              }
+
+              private EditText box(LinearLayout parent, String hint, String value, int variation) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(value);
+                  e.setSingleLine(true);
+                  e.setInputType(InputType.TYPE_CLASS_TEXT | variation);
+                  parent.addView(e);
+                  return e;
+              }
+
+              private void pick(int request) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType(request == PICK_VIDEO ? "video/*" : "*/*");
+                  startActivityForResult(i, request);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (result != RESULT_OK || data == null) return;
+                  if (request == PICK_VIDEO) {
+                      videoUri = data.getData();
+                      linkBox.setText("");
+                      status.setText("Video select aachu");
+                  } else if (request == PICK_SUBS) {
+                      subsUri = data.getData();
+                      subsButton.setText("Subtitle select aachu (maatha thodunga)");
+                  }
+              }
+
+              private void openVoiceSettings() {
+                  try {
+                      startActivity(new Intent("com.android.settings.TTS_SETTINGS"));
+                  } catch (Exception e) {
+                      status.setText("Phone Settings-la 'Text-to-speech' thedunga");
+                  }
+              }
+
+              private void show(String message) {
+                  ui.post(() -> status.setText(message));
+              }
+
+              private void start() {
+                  if (busy) return;
+                  String link = linkBox.getText().toString().trim();
+                  String key = keyBox.getText().toString().trim();
+                  String model = modelBox.getText().toString().trim();
+                  String youtube = Subs.youtubeId(link);
+                  Uri picked = videoUri, subs = subsUri;
+                  String lang = LANG_CODES[langBox.getSelectedItemPosition()];
+                  prefs.edit().putString("key", key).putString("model", model).apply();
+
+                  if (link.isEmpty() && picked == null) { status.setText("Mudhalla video select pannunga"); return; }
+                  if (!link.isEmpty() && youtube == null && !link.startsWith("https://")) {
+                      status.setText("https:// la start aagura link venum"); return;
+                  }
+                  if (subs == null && key.isEmpty()) { status.setText("API key illa subtitle file, onnu venum"); return; }
+                  if (!ttsReady || tts.setLanguage(new Locale("ta", "IN")) < 0) {
+                      status.setText("Phone-la Tamil voice illa. Keezha 'Tamil voice settings' la Tamil install pannunga.");
+                      return;
+                  }
+
+                  stop();
+                  busy = true;
+                  startButton.setEnabled(false);
+                  status.setText("Ready aaguthu...");
+                  new Thread(() -> {
+                      try {
+                          File video = null;
+                          String mime = "video/mp4";
+                          if (youtube == null) {
+                              video = new File(getCacheDir(), "video.mp4");
+                              if (link.isEmpty()) {
+                                  String type = getContentResolver().getType(picked);
+                                  if (type != null) mime = type;
+                                  show("Video copy aaguthu...");
+                                  copy(getContentResolver().openInputStream(picked), video);
+                              } else {
+                                  show("Video download aaguthu...");
+                                  HttpURLConnection c = (HttpURLConnection) new URL(link).openConnection();
+                                  c.setConnectTimeout(30000);
+                                  c.setReadTimeout(60000);
+                                  if (c.getResponseCode() >= 300) throw new IOException("Download fail: " + c.getResponseCode());
+                                  String type = c.getContentType();
+                                  if (type != null && type.startsWith("text/")) throw new IOException("Idhu direct video link illa");
+                                  if (type != null && type.startsWith("video/")) mime = type.split(";")[0];
+                                  copy(c.getInputStream(), video);
+                              }
+                          }
+                          List<Subs.Line> result;
+                          if (subs != null) {
+                              result = fromSubtitles(subs, lang);
+                          } else {
+                              Gemini gemini = new Gemini(key, model);
+                              result = youtube != null ? gemini.fromYoutube(youtube, this::show)
+                                      : gemini.fromFile(video, mime, this::show);
+                          }
+                          if (result.isEmpty()) throw new IOException("Pechu / subtitle line onnum kidaikkala");
+                          File playable = video;
+                          ui.post(() -> {
+                              if (isDestroyed()) return;
+                              lines = result;
+                              spoken = -1;
+                              if (youtube != null) playYoutube(youtube); else playFile(playable);
+                              status.setText("Ready. " + result.size() + " lines.");
+                              done();
+                          });
+                      } catch (Throwable e) {
+                          ui.post(() -> {
+                              status.setText("Error: " + e);
+                              done();
+                          });
+                      }
+                  }).start();
+              }
+
+              private void done() {
+                  busy = false;
+                  startButton.setEnabled(true);
+              }
+
+              private static void copy(InputStream source, File target) throws IOException {
+                  try (InputStream in = source; OutputStream out = new FileOutputStream(target)) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                  }
+              }
+
+              private List<Subs.Line> fromSubtitles(Uri uri, String lang) throws Exception {
+                  List<Subs.Line> result;
+                  try (InputStream in = getContentResolver().openInputStream(uri)) {
+                      result = Subs.parse(new String(Gemini.readAll(in), "UTF-8"));
+                  }
+                  if (lang.equals("ta") || result.isEmpty()) return result;
+                  Translator translator = Translation.getClient(new TranslatorOptions.Builder()
+                          .setSourceLanguage(lang).setTargetLanguage("ta").build());
+                  try {
+                      show("Translation model download aaguthu (mudhal thadava mattum)...");
+                      Tasks.await(translator.downloadModelIfNeeded());
+                      for (int i = 0; i < result.size(); i++) {
+                          if (i % 20 == 0) show("Translate: " + i + " / " + result.size());
+                          result.get(i).text = Tasks.await(translator.translate(result.get(i).text));
+                      }
+                  } finally {
+                      translator.close();
+                  }
+                  return result;
+              }
+
+              private void playFile(File file) {
+                  videoView = new VideoView(this);
+                  FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -1, android.view.Gravity.CENTER);
+                  stage.addView(videoView, p);
+                  MediaController controls = new MediaController(this);
+                  controls.setAnchorView(videoView);
+                  videoView.setMediaController(controls);
+                  videoView.setOnPreparedListener(mp -> {
+                      mp.setVolume(0, 0);
+                      if (visible) videoView.start();
+                  });
+                  videoView.setOnErrorListener((mp, what, extra) -> {
+                      status.setText("Video play aagala (error " + what + "/" + extra + ")");
+                      return true;
+                  });
+                  videoView.setVideoPath(file.getAbsolutePath());
+              }
+
+              private void playYoutube(String id) {
+                  webView = new WebView(this);
+                  webView.getSettings().setJavaScriptEnabled(true);
+                  webView.getSettings().setDomStorageEnabled(true);
+                  webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                  webView.addJavascriptInterface(new Object() {
+                      @JavascriptInterface
+                      public void tick(double seconds, boolean playing) {
+                          ui.post(() -> speakAt((long) (seconds * 1000), playing));
+                      }
+                  }, "Dub");
+                  stage.addView(webView, new FrameLayout.LayoutParams(-1, -1));
+                  String html = "<html><body style='margin:0;background:#000'><div id='p'></div>"
+                          + "<script src='https://www.youtube.com/iframe_api'></script><script>"
+                          + "var player;function onYouTubeIframeAPIReady(){player=new YT.Player('p',{width:'100%',height:'100%',"
+                          + "videoId:'" + id + "',playerVars:{playsinline:1,origin:'https://com.tamildub.app'},"
+                          + "events:{onReady:function(e){e.target.mute();e.target.playVideo();"
+                          + "setInterval(function(){if(!player.isMuted())player.mute();"
+                          + "Dub.tick(player.getCurrentTime(),player.getPlayerState()==1);},250);}}});}"
+                          + "</script></body></html>";
+                  webView.loadDataWithBaseURL("https://com.tamildub.app", html, "text/html", "UTF-8", null);
+              }
+
+              private void tickFile() {
+                  if (videoView != null) speakAt(videoView.getCurrentPosition(), videoView.isPlaying());
+                  ui.postDelayed(this::tickFile, 250);
+              }
+
+              /** Speaks the line that belongs to the current video position. */
+              private void speakAt(long position, boolean playing) {
+                  if (lines == null) return;
+                  if (!playing || !visible) {
+                      if (spoken != -1) tts.stop();
+                      spoken = -1;
+                      return;
+                  }
+                  int now = -1;
+                  for (int i = 0; i < lines.size() && lines.get(i).start <= position; i++) now = i;
+                  if (now == spoken) return;
+                  spoken = now;
+                  if (now < 0) return;
+                  Subs.Line line = lines.get(now);
+                  if (position > line.end + 1000) return;
+                  caption.setText(line.text);
+                  // Tamil speech is often longer than the original, so speed up to fit the slot.
+                  float seconds = Math.max(1f, (line.end - line.start) / 1000f);
+                  tts.setSpeechRate(Math.min(1.8f, Math.max(1f, line.text.length() / (seconds * 13f))));
+                  tts.speak(line.text, TextToSpeech.QUEUE_FLUSH, null, "line" + now);
+              }
+
+              private void stop() {
+                  lines = null;
+                  spoken = -1;
+                  caption.setText("");
+                  if (tts != null) tts.stop();
+                  if (videoView != null) videoView.stopPlayback();
+                  videoView = null;
+                  stage.removeAllViews();
+                  if (webView != null) webView.destroy();
+                  webView = null;
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  visible = true;
+                  if (webView != null) webView.onResume();
+              }
+
+              @Override
+              protected void onPause() {
+                  visible = false;
+                  spoken = -1;
+                  tts.stop();
+                  if (videoView != null) videoView.pause();
+                  if (webView != null) webView.onPause();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  ui.removeCallbacksAndMessages(null);
+                  stop();
+                  tts.shutdown();
+                  super.onDestroy();
+              }
+          }
+          END_OF_FILE
+
+          # Fixed signing key: keep this unchanged, or updates will stop installing over the old app.
+          base64 -d > release.p12 <<'END_OF_KEY'
+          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
+          Iy4MAgInEA==
+          END_OF_KEY
+
+      - name: Build APK
+        env:
+          BUILD_NO: ${{ github.run_number }}
+        run: |
+          gradle :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk TamilDub.apk
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" TamilDub.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Tamil Dub 1.${{ github.run_number }}" --notes "Download TamilDub.apk and install."

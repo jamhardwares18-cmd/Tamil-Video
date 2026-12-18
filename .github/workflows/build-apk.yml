@@ -335,6 +335,16 @@ jobs:
           package com.tamildub.app;
 
           import android.app.Activity;
+          import android.content.ContentValues;
+          import android.media.MediaMetadataRetriever;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.speech.tts.UtteranceProgressListener;
+          import java.io.FileInputStream;
+          import java.util.ArrayList;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.net.Uri;
@@ -385,7 +395,11 @@ jobs:
               private EditText keyBox, modelBox, linkBox;
               private Spinner langBox, maleBox, femaleBox;
               private final java.util.List<android.speech.tts.Voice> taVoices = new java.util.ArrayList<>();
-              private Button startButton, subsButton;
+              private Button startButton, subsButton, exportButton;
+              private ScrollView mainScroll, settingsScroll;
+              private File currentVideo;
+              private volatile CountDownLatch synthLatch;
+              private volatile boolean synthFailed;
               private TextView status, caption;
               private FrameLayout stage;
               private VideoView videoView;
@@ -409,42 +423,56 @@ jobs:
                   int height = (int) (230 * getResources().getDisplayMetrics().density);
                   root.addView(stage, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height));
 
+                  int pad = (int) (16 * getResources().getDisplayMetrics().density);
                   LinearLayout form = new LinearLayout(this);
                   form.setOrientation(LinearLayout.VERTICAL);
-                  int pad = (int) (16 * getResources().getDisplayMetrics().density);
                   form.setPadding(pad, pad, pad, pad);
+                  LinearLayout settings = new LinearLayout(this);
+                  settings.setOrientation(LinearLayout.VERTICAL);
+                  settings.setPadding(pad, pad, pad, pad);
+
+                  // Main page: only what you need every time.
                   caption = text(form, "");
                   caption.setTextSize(18);
                   status = text(form, "Video select pannunga");
-
                   button(form, "1. Phone video select pannu", v -> pick(PICK_VIDEO));
                   linkBox = box(form, "Illa: YouTube / mp4 link paste pannunga", "", InputType.TYPE_TEXT_VARIATION_URI);
-                  keyBox = box(form, "Gemini API key (optional)", prefs.getString("key", ""), InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                  modelBox = box(form, "Gemini model", prefs.getString("model", "gemini-flash-latest"), 0);
+                  startButton = button(form, "2. Tamil-la paaru", v -> start());
+                  exportButton = button(form, "3. Tamil video download pannu", v -> exportVideo());
+                  button(form, "Settings", v -> showSettings(true));
 
-                  text(form, "Key illana: subtitle file (.srt / .vtt) venum");
-                  subsButton = button(form, "Subtitle file select pannu", v -> pick(PICK_SUBS));
-                  text(form, "Subtitle language");
+                  // Settings page: key, model, subtitle, voices.
+                  button(settings, "< Back", v -> showSettings(false));
+                  TextView title = text(settings, "Settings");
+                  title.setTextSize(22);
+                  keyBox = box(settings, "Gemini API key (optional)", prefs.getString("key", ""), InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  modelBox = box(settings, "Gemini model", prefs.getString("model", "gemini-flash-latest"), 0);
+
+                  text(settings, "Key illana: subtitle file (.srt / .vtt) venum");
+                  subsButton = button(settings, "Subtitle file select pannu", v -> pick(PICK_SUBS));
+                  text(settings, "Subtitle language");
                   langBox = new Spinner(this);
                   langBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, LANG_NAMES));
-                  form.addView(langBox);
+                  settings.addView(langBox);
 
-                  text(form, "Aan kural (Tamil voice)");
+                  text(settings, "Aan kural (Tamil voice)");
                   maleBox = new Spinner(this);
-                  form.addView(maleBox);
-                  button(form, "Kettu paaru (aan)", v -> testVoice(maleBox));
-                  text(form, "Pen / kuzhandhai kural");
+                  settings.addView(maleBox);
+                  button(settings, "Kettu paaru (aan)", v -> testVoice(maleBox));
+                  text(settings, "Pen / kuzhandhai kural");
                   femaleBox = new Spinner(this);
-                  form.addView(femaleBox);
-                  button(form, "Kettu paaru (pen)", v -> testVoice(femaleBox));
+                  settings.addView(femaleBox);
+                  button(settings, "Kettu paaru (pen)", v -> testVoice(femaleBox));
                   fillVoices();
+                  button(settings, "Tamil voice settings", v -> openVoiceSettings());
 
-                  startButton = button(form, "2. Tamil-la paaru", v -> start());
-                  button(form, "Tamil voice settings", v -> openVoiceSettings());
-
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.addView(form);
-                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                  mainScroll = new ScrollView(this);
+                  mainScroll.addView(form);
+                  settingsScroll = new ScrollView(this);
+                  settingsScroll.addView(settings);
+                  settingsScroll.setVisibility(View.GONE);
+                  root.addView(mainScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                  root.addView(settingsScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
                   setContentView(root);
 
                   Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
@@ -465,7 +493,21 @@ jobs:
 
                   tts = new TextToSpeech(this, code -> ui.post(() -> {
                       ttsReady = code == TextToSpeech.SUCCESS;
-                      if (ttsReady) loadVoices();
+                      if (ttsReady) {
+                          loadVoices();
+                          tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override public void onStart(String id) { }
+                              @Override public void onDone(String id) {
+                                  CountDownLatch l = synthLatch;
+                                  if (l != null) l.countDown();
+                              }
+                              @Override public void onError(String id) {
+                                  synthFailed = true;
+                                  CountDownLatch l = synthLatch;
+                                  if (l != null) l.countDown();
+                              }
+                          });
+                      }
                   }));
                   ui.post(this::tickFile);
               }
@@ -643,6 +685,7 @@ jobs:
                               if (isDestroyed()) return;
                               lines = result;
                               spoken = -1;
+                              currentVideo = youtube == null ? playable : null;
                               if (youtube != null) playYoutube(youtube); else playFile(playable);
                               status.setText("Ready. " + result.size() + " lines.");
                               done();
@@ -745,7 +788,7 @@ jobs:
 
               /** Speaks the line that belongs to the current video position. */
               private void speakAt(long position, boolean playing) {
-                  if (lines == null) return;
+                  if (lines == null || busy) return;
                   if (!playing || !visible) {
                       if (spoken != -1) tts.stop();
                       spoken = -1;
@@ -759,22 +802,142 @@ jobs:
                   Subs.Line line = lines.get(now);
                   if (position > line.end + 1000) return;
                   caption.setText(line.text);
+                  Plan plan = planFor(line);
+                  tts.setSpeechRate(plan.rate);
+                  if (plan.voice != null) tts.setVoice(plan.voice);
+                  tts.setPitch(plan.pitch);
+                  tts.speak(line.text, TextToSpeech.QUEUE_FLUSH, null, "line" + now);
+              }
+
+              private static class Plan {
+                  android.speech.tts.Voice voice;
+                  float pitch = 1f, rate = 1f;
+              }
+
+              /** Which voice, pitch and speed to use for one line. Must run on the main thread. */
+              private Plan planFor(Subs.Line line) {
+                  Plan p = new Plan();
                   // Tamil speech is often longer than the original, so speed up to fit the slot.
                   float seconds = Math.max(1f, (line.end - line.start) / 1000f);
-                  tts.setSpeechRate(Math.min(1.8f, Math.max(1f, line.text.length() / (seconds * 13f))));
+                  p.rate = Math.min(1.8f, Math.max(1f, line.text.length() / (seconds * 13f)));
                   boolean man = "m".equals(line.who), known = man || "f".equals(line.who) || "c".equals(line.who);
                   int pick = !known ? 0 : (man ? maleBox : femaleBox).getSelectedItemPosition();
-                  if (pick > 0 && pick <= taVoices.size()) tts.setVoice(taVoices.get(pick - 1));
+                  if (pick > 0 && pick <= taVoices.size()) p.voice = taVoices.get(pick - 1);
                   boolean twoVoices = maleBox.getSelectedItemPosition() > 0 && femaleBox.getSelectedItemPosition() > 0
                           && maleBox.getSelectedItemPosition() != femaleBox.getSelectedItemPosition();
                   // Two different voices: only the child needs a pitch change. One voice: change pitch for everyone.
-                  tts.setPitch("c".equals(line.who) ? (twoVoices ? 1.4f : 1.6f)
-                          : twoVoices ? 1f : "f".equals(line.who) ? 1.2f : man ? 0.8f : 1f);
-                  tts.speak(line.text, TextToSpeech.QUEUE_FLUSH, null, "line" + now);
+                  p.pitch = "c".equals(line.who) ? (twoVoices ? 1.4f : 1.6f)
+                          : twoVoices ? 1f : "f".equals(line.who) ? 1.2f : man ? 0.8f : 1f;
+                  return p;
+              }
+
+              private void showSettings(boolean open) {
+                  settingsScroll.setVisibility(open ? View.VISIBLE : View.GONE);
+                  mainScroll.setVisibility(open ? View.GONE : View.VISIBLE);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (settingsScroll.getVisibility() == View.VISIBLE) showSettings(false); else super.onBackPressed();
+              }
+
+              /** Saves the Tamil-dubbed video as a new mp4 file. */
+              private void exportVideo() {
+                  if (busy) return;
+                  if (lines == null || lines.isEmpty()) {
+                      status.setText("Mudhalla '2. Tamil-la paaru' thottu ready pannunga");
+                      return;
+                  }
+                  if (currentVideo == null || !currentVideo.exists()) {
+                      status.setText("YouTube video download panna mudiyaadhu. Phone video / mp4 link-la mattum work aagum.");
+                      return;
+                  }
+                  if (videoView != null) videoView.pause();
+                  tts.stop();
+                  spoken = -1;
+                  final List<Subs.Line> snapshot = new ArrayList<>(lines);
+                  final Plan[] plans = new Plan[snapshot.size()];
+                  for (int i = 0; i < plans.length; i++) plans[i] = planFor(snapshot.get(i));
+                  final File video = currentVideo;
+                  busy = true;
+                  startButton.setEnabled(false);
+                  exportButton.setEnabled(false);
+                  new Thread(() -> {
+                      try {
+                          File dir = new File(getCacheDir(), "dub");
+                          dir.mkdirs();
+                          File[] old = dir.listFiles();
+                          if (old != null) for (File f : old) f.delete();
+                          File[] wavs = new File[plans.length];
+                          for (int i = 0; i < plans.length; i++) {
+                              show("Tamil voice ready aaguthu: " + (i + 1) + " / " + plans.length);
+                              if (plans[i].voice != null) tts.setVoice(plans[i].voice);
+                              tts.setPitch(plans[i].pitch);
+                              tts.setSpeechRate(plans[i].rate);
+                              wavs[i] = new File(dir, "line" + i + ".wav");
+                              synthFailed = false;
+                              synthLatch = new CountDownLatch(1);
+                              int r = tts.synthesizeToFile(snapshot.get(i).text, new Bundle(), wavs[i], "syn" + i);
+                              if (r != TextToSpeech.SUCCESS) throw new IOException("Voice synthesize aagala");
+                              if (!synthLatch.await(60, TimeUnit.SECONDS)) throw new IOException("Voice romba neram aachu");
+                              if (synthFailed) throw new IOException("Voice synthesize aagala (line " + (i + 1) + ")");
+                          }
+                          show("Audio serkkuthu...");
+                          long durationUs = 0;
+                          int rotation = 0;
+                          MediaMetadataRetriever mr = new MediaMetadataRetriever();
+                          try {
+                              mr.setDataSource(video.getAbsolutePath());
+                              String d = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                              String rot = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                              if (d != null) durationUs = Long.parseLong(d) * 1000;
+                              if (rot != null) rotation = Integer.parseInt(rot);
+                          } finally {
+                              mr.release();
+                          }
+                          File m4a = DubExport.makeAudio(snapshot, wavs, durationUs, dir);
+                          show("Video + Tamil audio serkkuthu...");
+                          File merged = new File(dir, "TamilDub.mp4");
+                          DubExport.merge(video, m4a, merged, rotation);
+                          show("Mudinjathu! " + saveVideo(merged));
+                      } catch (Throwable e) {
+                          show("Download error: " + e);
+                      } finally {
+                          ui.post(() -> {
+                              busy = false;
+                              startButton.setEnabled(true);
+                              exportButton.setEnabled(true);
+                          });
+                      }
+                  }).start();
+              }
+
+              private String saveVideo(File f) throws IOException {
+                  String name = "TamilDub_" + System.currentTimeMillis() + ".mp4";
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      ContentValues cv = new ContentValues();
+                      cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                      cv.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+                      cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/TamilDub");
+                      Uri uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+                      if (uri == null) throw new IOException("Save aagala");
+                      try (OutputStream o = getContentResolver().openOutputStream(uri); InputStream in = new FileInputStream(f)) {
+                          byte[] buf = new byte[65536];
+                          for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                      }
+                      return "Gallery-la Movies/TamilDub folder-la irukku (" + name + ")";
+                  }
+                  File dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+                  if (dir == null) throw new IOException("Storage kidaikkala");
+                  dir.mkdirs();
+                  File dest = new File(dir, name);
+                  copy(new FileInputStream(f), dest);
+                  return "File: " + dest.getAbsolutePath();
               }
 
               private void stop() {
                   lines = null;
+                  currentVideo = null;
                   spoken = -1;
                   caption.setText("");
                   if (tts != null) tts.stop();
@@ -808,6 +971,325 @@ jobs:
                   stop();
                   tts.shutdown();
                   super.onDestroy();
+              }
+          }
+          END_OF_FILE
+
+          cat > app/src/main/java/com/tamildub/app/Pcm.java <<'END_OF_FILE'
+          package com.tamildub.app;
+
+          import java.io.BufferedInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.DataInputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.Arrays;
+          import java.util.List;
+
+          /** Plain audio helpers: read the WAV files made by text-to-speech and lay them out on a timeline. */
+          class Pcm {
+              static class Clip {
+                  long start;
+                  int samples;
+                  File file;
+              }
+
+              private static int le16(byte[] b, int p) { return (b[p] & 255) | ((b[p + 1] & 255) << 8); }
+
+              private static int le32(byte[] b, int p) {
+                  return (b[p] & 255) | ((b[p + 1] & 255) << 8) | ((b[p + 2] & 255) << 16) | ((b[p + 3] & 255) << 24);
+              }
+
+              /** Returns mono 16-bit samples. rateOut[0] gets the sample rate. */
+              static short[] readWav(File f, int[] rateOut) throws IOException {
+                  ByteArrayOutputStream all = new ByteArrayOutputStream();
+                  try (InputStream in = new FileInputStream(f)) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
+                  }
+                  byte[] b = all.toByteArray();
+                  if (b.length < 12 || b[0] != 'R' || b[1] != 'I' || b[2] != 'F' || b[3] != 'F') {
+                      throw new IOException("Voice file WAV illa");
+                  }
+                  int channels = 1, rate = 0, bits = 16, pos = -1, len = 0;
+                  int p = 12;
+                  while (p + 8 <= b.length) {
+                      int size = le32(b, p + 4);
+                      boolean fmt = b[p] == 'f' && b[p + 1] == 'm' && b[p + 2] == 't' && b[p + 3] == ' ';
+                      boolean data = b[p] == 'd' && b[p + 1] == 'a' && b[p + 2] == 't' && b[p + 3] == 'a';
+                      if (fmt && p + 24 <= b.length) {
+                          channels = le16(b, p + 10);
+                          rate = le32(b, p + 12);
+                          bits = le16(b, p + 22);
+                      }
+                      if (data) {
+                          pos = p + 8;
+                          len = (size <= 0 || (long) pos + size > b.length) ? b.length - pos : size;
+                          break;
+                      }
+                      if (size < 0) break;
+                      p += 8 + size + (size & 1);
+                  }
+                  if (pos < 0 || rate <= 0 || channels < 1) throw new IOException("Voice file padikka mudiyala");
+                  if (bits != 16) throw new IOException("Voice audio format support illa (" + bits + " bit)");
+                  int frames = len / (2 * channels);
+                  short[] out = new short[frames];
+                  for (int i = 0; i < frames; i++) {
+                      int sum = 0;
+                      for (int c = 0; c < channels; c++) {
+                          int o = pos + (i * channels + c) * 2;
+                          sum += (short) ((b[o] & 255) | (b[o + 1] << 8));
+                      }
+                      out[i] = (short) (sum / channels);
+                  }
+                  rateOut[0] = rate;
+                  return out;
+              }
+
+              static short[] resample(short[] in, int from, int to) {
+                  if (from == to || in.length == 0) return in;
+                  int n = (int) ((long) in.length * to / from);
+                  short[] out = new short[n];
+                  for (int i = 0; i < n; i++) {
+                      double x = (double) i * from / to;
+                      int j = (int) x;
+                      double frac = x - j;
+                      int a = in[Math.min(j, in.length - 1)], c = in[Math.min(j + 1, in.length - 1)];
+                      out[i] = (short) (a + (c - a) * frac);
+                  }
+                  return out;
+              }
+
+              static void writePcm(File f, short[] s) throws IOException {
+                  byte[] b = new byte[s.length * 2];
+                  for (int i = 0; i < s.length; i++) {
+                      b[2 * i] = (byte) s[i];
+                      b[2 * i + 1] = (byte) (s[i] >> 8);
+                  }
+                  try (OutputStream o = new FileOutputStream(f)) { o.write(b); }
+              }
+
+              /** Streams the whole timeline: silence between clips, clip audio where a clip starts. */
+              static class Source {
+                  private final List<Clip> clips;
+                  private int idx;
+                  private long pos;
+                  private DataInputStream in;
+                  private int left;
+
+                  Source(List<Clip> clips) { this.clips = clips; }
+
+                  void read(short[] out, int n) throws IOException {
+                      int filled = 0;
+                      while (filled < n) {
+                          Clip c = idx < clips.size() ? clips.get(idx) : null;
+                          if (c == null || pos < c.start) {
+                              int gap = (int) (c == null ? n - filled : Math.min(n - filled, c.start - pos));
+                              Arrays.fill(out, filled, filled + gap, (short) 0);
+                              filled += gap;
+                              pos += gap;
+                              continue;
+                          }
+                          if (in == null) {
+                              in = new DataInputStream(new BufferedInputStream(new FileInputStream(c.file)));
+                              left = c.samples;
+                          }
+                          int take = Math.min(n - filled, left);
+                          byte[] bytes = new byte[take * 2];
+                          in.readFully(bytes);
+                          for (int i = 0; i < take; i++) {
+                              out[filled + i] = (short) ((bytes[2 * i] & 255) | (bytes[2 * i + 1] << 8));
+                          }
+                          filled += take;
+                          pos += take;
+                          left -= take;
+                          if (left == 0) {
+                              in.close();
+                              in = null;
+                              idx++;
+                          }
+                      }
+                  }
+
+                  void close() {
+                      try { if (in != null) in.close(); } catch (IOException ignored) { }
+                  }
+              }
+          }
+          END_OF_FILE
+
+          cat > app/src/main/java/com/tamildub/app/DubExport.java <<'END_OF_FILE'
+          package com.tamildub.app;
+
+          import android.media.MediaCodec;
+          import android.media.MediaCodecInfo;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.media.MediaMuxer;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Builds the Tamil audio track and joins it with the original video picture (no re-encoding of the video). */
+          class DubExport {
+
+              /** Lays the synthesized lines on a timeline and encodes it as an AAC .m4a file. */
+              static File makeAudio(List<Subs.Line> lines, File[] wavs, long videoDurationUs, File dir) throws Exception {
+                  List<Pcm.Clip> clips = new ArrayList<>();
+                  int rate = 0;
+                  long previousEnd = 0;
+                  for (int i = 0; i < lines.size(); i++) {
+                      if (wavs[i] == null || !wavs[i].exists() || wavs[i].length() < 100) continue;
+                      int[] r = new int[1];
+                      short[] s = Pcm.readWav(wavs[i], r);
+                      if (rate == 0) rate = r[0];
+                      s = Pcm.resample(s, r[0], rate);
+                      if (s.length == 0) continue;
+                      Pcm.Clip c = new Pcm.Clip();
+                      // A Tamil line can run longer than its slot; push the next line later instead of overlapping.
+                      c.start = Math.max(lines.get(i).start * rate / 1000, previousEnd);
+                      c.samples = s.length;
+                      c.file = new File(dir, "clip" + i + ".pcm");
+                      Pcm.writePcm(c.file, s);
+                      clips.add(c);
+                      previousEnd = c.start + s.length;
+                  }
+                  if (clips.isEmpty()) throw new IOException("Tamil voice audio onnum kidaikkala");
+                  long total = Math.max(videoDurationUs * rate / 1000000L, previousEnd) + rate / 2;
+                  File out = new File(dir, "dub.m4a");
+                  Pcm.Source source = new Pcm.Source(clips);
+                  try {
+                      encode(source, rate, total, out);
+                  } finally {
+                      source.close();
+                      for (Pcm.Clip c : clips) c.file.delete();
+                  }
+                  return out;
+              }
+
+              private static void encode(Pcm.Source source, int rate, long totalSamples, File out) throws Exception {
+                  MediaFormat format = MediaFormat.createAudioFormat("audio/mp4a-latm", rate, 1);
+                  format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                  format.setInteger(MediaFormat.KEY_BIT_RATE, 64000);
+                  format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
+                  MediaCodec codec = MediaCodec.createEncoderByType("audio/mp4a-latm");
+                  MediaMuxer muxer = null;
+                  boolean muxing = false;
+                  try {
+                      codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                      codec.start();
+                      muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                      int track = -1;
+                      short[] pcm = new short[4096];
+                      long emitted = 0;
+                      boolean inputDone = false, outputDone = false;
+                      MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                      while (!outputDone) {
+                          if (!inputDone) {
+                              int i = codec.dequeueInputBuffer(10000);
+                              if (i >= 0) {
+                                  ByteBuffer b = codec.getInputBuffer(i);
+                                  b.clear();
+                                  int n = (int) Math.min(pcm.length, totalSamples - emitted);
+                                  long pts = emitted * 1000000L / rate;
+                                  if (n <= 0) {
+                                      codec.queueInputBuffer(i, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inputDone = true;
+                                  } else {
+                                      source.read(pcm, n);
+                                      b.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(pcm, 0, n);
+                                      codec.queueInputBuffer(i, 0, n * 2, pts, 0);
+                                      emitted += n;
+                                  }
+                              }
+                          }
+                          int o = codec.dequeueOutputBuffer(info, 10000);
+                          if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              track = muxer.addTrack(codec.getOutputFormat());
+                              muxer.start();
+                              muxing = true;
+                          } else if (o >= 0) {
+                              ByteBuffer ob = codec.getOutputBuffer(o);
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0;
+                              if (info.size > 0 && muxing) {
+                                  ob.position(info.offset);
+                                  ob.limit(info.offset + info.size);
+                                  muxer.writeSampleData(track, ob, info);
+                              }
+                              codec.releaseOutputBuffer(o, false);
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true;
+                          }
+                      }
+                      if (muxing) {
+                          muxer.stop();
+                          muxing = false;
+                      }
+                  } finally {
+                      try { codec.stop(); } catch (Exception ignored) { }
+                      codec.release();
+                      if (muxer != null) {
+                          try { if (muxing) muxer.stop(); } catch (Exception ignored) { }
+                          muxer.release();
+                      }
+                  }
+              }
+
+              /** Copies the video picture as it is and the new audio, interleaved by time. */
+              static void merge(File video, File audio, File out, int rotation) throws Exception {
+                  MediaExtractor v = new MediaExtractor();
+                  MediaExtractor a = new MediaExtractor();
+                  MediaMuxer muxer = null;
+                  boolean started = false;
+                  try {
+                      v.setDataSource(video.getAbsolutePath());
+                      a.setDataSource(audio.getAbsolutePath());
+                      int vt = -1;
+                      for (int i = 0; i < v.getTrackCount(); i++) {
+                          String mime = v.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                          if (mime != null && mime.startsWith("video/")) { vt = i; break; }
+                      }
+                      if (vt < 0) throw new IOException("Video track kidaikkala");
+                      v.selectTrack(vt);
+                      a.selectTrack(0);
+                      muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                      if (rotation != 0) muxer.setOrientationHint(rotation);
+                      int mv = muxer.addTrack(v.getTrackFormat(vt));
+                      int ma = muxer.addTrack(a.getTrackFormat(0));
+                      muxer.start();
+                      started = true;
+                      ByteBuffer buf = ByteBuffer.allocate(8 << 20);
+                      MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+                      while (true) {
+                          long vTime = v.getSampleTime(), aTime = a.getSampleTime();
+                          if (vTime < 0 && aTime < 0) break;
+                          boolean useVideo = aTime < 0 || (vTime >= 0 && vTime <= aTime);
+                          MediaExtractor ex = useVideo ? v : a;
+                          buf.clear();
+                          int size = ex.readSampleData(buf, 0);
+                          if (size < 0) break;
+                          bi.set(0, size, ex.getSampleTime(),
+                                  (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                          muxer.writeSampleData(useVideo ? mv : ma, buf, bi);
+                          ex.advance();
+                      }
+                      muxer.stop();
+                      started = false;
+                  } finally {
+                      if (muxer != null) {
+                          try { if (started) muxer.stop(); } catch (Exception ignored) { }
+                          muxer.release();
+                      }
+                      v.release();
+                      a.release();
+                  }
               }
           }
           END_OF_FILE

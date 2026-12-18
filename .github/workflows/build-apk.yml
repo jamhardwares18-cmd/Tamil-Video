@@ -291,9 +291,22 @@ jobs:
                   JSONObject request = new JSONObject()
                           .put("contents", new JSONArray().put(new JSONObject().put("parts", parts)))
                           .put("generationConfig", new JSONObject().put("responseMimeType", "application/json"));
-                  HttpURLConnection c = open(HOST + "/v1beta/models/" + model + ":generateContent", "POST");
-                  send(c, request);
-                  JSONObject candidate = new JSONObject(body(c)).getJSONArray("candidates").getJSONObject(0);
+                  String reply;
+                  for (int attempt = 1; ; attempt++) {
+                      try {
+                          HttpURLConnection c = open(HOST + "/v1beta/models/" + model + ":generateContent", "POST");
+                          send(c, request);
+                          reply = body(c);
+                          break;
+                      } catch (IOException e) {
+                          String m = String.valueOf(e.getMessage());
+                          boolean busy = m.startsWith("Gemini 503") || m.startsWith("Gemini 429") || m.startsWith("Gemini 500");
+                          if (!busy || attempt >= 5) throw e;
+                          status.show("Google busy-a irukku. Thirumba try pannuthu (" + attempt + "/4)...");
+                          Thread.sleep(8000L * attempt);
+                      }
+                  }
+                  JSONObject candidate = new JSONObject(reply).getJSONArray("candidates").getJSONObject(0);
                   if ("MAX_TOKENS".equals(candidate.optString("finishReason"))) {
                       throw new IOException("Video romba perusu. Chinna video try pannunga.");
                   }

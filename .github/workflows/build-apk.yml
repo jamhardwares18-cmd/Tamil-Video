@@ -499,7 +499,7 @@ jobs:
                       settings.addView(voiceBox[r]);
                       button(settings, "Kettu paaru: " + ROLE_NAMES[r], v -> testVoice(role));
                   }
-                  text(settings, "Offline-la yaar pesuranu theriyaadhu, adhanaala adhu 'Default' voice-la pesum.");
+                  text(settings, "Offline-la kuralin pitch-a vachi aan / pen / kuzhandhai-nu kanippom (thatha / patti kandupidikka mudiyaadhu, adhu 'Default' voice-la pesum). Nalla payan-ku 'Pen kural'-ku pen voice select pannunga.");
                   fillVoices();
                   button(settings, "Tamil voice settings", v -> openVoiceSettings());
 
@@ -1279,6 +1279,81 @@ jobs:
                       sink.write(out, n);
                   }
               }
+
+              /** Measures voice pitch while audio streams by (16 kHz mono 16-bit bytes), then guesses man / woman / child per time range. */
+              static class Pitch {
+                  private static final int WIN = 320, HOP = 240, MIN_LAG = 20, MAX_LAG = 114; // at 8 kHz: 400 Hz .. 70 Hz
+                  private final float[] ring = new float[WIN];
+                  private long total = 0;
+                  private int half = 0;
+                  private float pendingSample = 0;
+                  private float[] times = new float[1024], f0s = new float[1024];
+                  private int count = 0;
+
+                  /** bytes: 16 kHz, 16-bit little endian, mono. */
+                  void feed(byte[] bytes, int length) {
+                      for (int i = 0; i + 1 < length; i += 2) {
+                          float v = (short) ((bytes[i] & 255) | (bytes[i + 1] << 8)) / 32768f;
+                          if (half == 0) {
+                              pendingSample = v;
+                              half = 1;
+                              continue;
+                          }
+                          half = 0;
+                          ring[(int) (total % WIN)] = (pendingSample + v) / 2f; // 8 kHz sample
+                          total++;
+                          if (total >= WIN && total % HOP == 0) frame();
+                      }
+                  }
+
+                  private void frame() {
+                      float[] x = new float[WIN];
+                      double energy = 0;
+                      for (int i = 0; i < WIN; i++) {
+                          x[i] = ring[(int) ((total - WIN + i) % WIN)];
+                          energy += x[i] * x[i];
+                      }
+                      if (Math.sqrt(energy / WIN) < 0.01) return; // too quiet
+                      double[] r = new double[MAX_LAG + 2];
+                      double max = 0;
+                      for (int lag = MIN_LAG; lag <= MAX_LAG; lag++) {
+                          double num = 0, a = 0, b = 0;
+                          for (int i = 0; i + lag < WIN; i++) {
+                              num += x[i] * x[i + lag];
+                              a += x[i] * x[i];
+                              b += x[i + lag] * x[i + lag];
+                          }
+                          r[lag] = num / Math.sqrt(a * b + 1e-9);
+                          if (r[lag] > max) max = r[lag];
+                      }
+                      if (max < 0.5) return; // not clearly voiced
+                      int best = -1;
+                      for (int lag = MIN_LAG + 1; lag <= MAX_LAG; lag++) {
+                          if (r[lag] >= 0.9 * max && r[lag] >= r[lag - 1] && r[lag] >= r[lag + 1]) { best = lag; break; }
+                      }
+                      if (best < 0) return;
+                      if (count == times.length) {
+                          times = java.util.Arrays.copyOf(times, count * 2);
+                          f0s = java.util.Arrays.copyOf(f0s, count * 2);
+                      }
+                      times[count] = (total - WIN / 2) / 8000f;
+                      f0s[count] = 8000f / best;
+                      count++;
+                  }
+
+                  /** "m", "f" or "c", or "" when there was not enough clear voice. Times in milliseconds. */
+                  String classify(long startMs, long endMs) {
+                      java.util.List<Float> in = new java.util.ArrayList<>();
+                      for (int i = 0; i < count; i++) {
+                          long t = (long) (times[i] * 1000);
+                          if (t >= startMs && t <= endMs) in.add(f0s[i]);
+                      }
+                      if (in.size() < 5) return "";
+                      java.util.Collections.sort(in);
+                      float median = in.get(in.size() / 2);
+                      return median < 160f ? "m" : median < 255f ? "f" : "c";
+                  }
+              }
           }
           END_OF_FILE
 
@@ -1591,7 +1666,9 @@ jobs:
                       final Recognizer recognizer = new Recognizer(model, 16000.0f);
                       rec = recognizer;
                       recognizer.setWords(true);
+                      final Pcm.Pitch pitch = new Pcm.Pitch();
                       Pcm.To16k to16k = new Pcm.To16k((bytes, n) -> {
+                          pitch.feed(bytes, n);
                           if (recognizer.acceptWaveForm(bytes, n)) take(recognizer.getResult(), lines);
                       });
                       to16k.rate(rate);
@@ -1657,6 +1734,8 @@ jobs:
                       }
                       to16k.flush();
                       take(recognizer.getFinalResult(), lines);
+                      // Offline has no speaker information, so guess man / woman / child from the voice pitch.
+                      for (Subs.Line l : lines) l.who = pitch.classify(l.start, l.end);
                   } finally {
                       if (dec != null) {
                           try { dec.stop(); } catch (Exception ignored) { }

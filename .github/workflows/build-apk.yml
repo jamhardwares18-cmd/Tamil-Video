@@ -687,8 +687,8 @@ jobs:
                           if (subs != null) {
                               result = fromSubtitles(subs, lang);
                           } else if (offline) {
-                              File model = OfflineAsr.ensureModel(getFilesDir(), offlineModel, this::show);
-                              List<Subs.Line> heard = OfflineAsr.recognize(video, model, this::show);
+                              File voskDir = OfflineAsr.ensureModel(getFilesDir(), offlineModel, this::show);
+                              List<Subs.Line> heard = OfflineAsr.recognize(video, voskDir, this::show);
                               show("Tamil-la maathuthu...");
                               result = translateToTamil(heard, lang);
                           } else {

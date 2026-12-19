@@ -60,6 +60,7 @@ jobs:
                   targetSdk 34
                   versionCode buildNo
                   versionName "1.${buildNo}"
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
               }
               signingConfigs {
                   fixed {
@@ -85,6 +86,8 @@ jobs:
 
           dependencies {
               implementation 'com.google.mlkit:translate:17.0.3'
+              implementation('com.alphacephei:vosk-android:0.3.32+') { exclude group: 'net.java.dev.jna', module: 'jna' }
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
           }
           END_OF_FILE
 
@@ -448,9 +451,9 @@ jobs:
                   keyBox = box(settings, "Gemini API key (optional)", prefs.getString("key", ""), InputType.TYPE_TEXT_VARIATION_PASSWORD);
                   modelBox = box(settings, "Gemini model", prefs.getString("model", "gemini-flash-latest"), 0);
 
-                  text(settings, "Key illana: subtitle file (.srt / .vtt) venum");
+                  text(settings, "Key illana: video-vae offline-la thaanaa Tamil-aa maathum (mudhal thadava internet venum). Illana subtitle file (.srt / .vtt) podalaam.");
                   subsButton = button(settings, "Subtitle file select pannu", v -> pick(PICK_SUBS));
-                  text(settings, "Subtitle language");
+                  text(settings, "Video / subtitle mozhi (offline-ku idhu mukkiyam)");
                   langBox = new Spinner(this);
                   langBox.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, LANG_NAMES));
                   settings.addView(langBox);
@@ -638,7 +641,16 @@ jobs:
                   if (!link.isEmpty() && youtube == null && !link.startsWith("https://")) {
                       status.setText("https:// la start aagura link venum"); return;
                   }
-                  if (subs == null && key.isEmpty()) { status.setText("API key illa subtitle file, onnu venum"); return; }
+                  final boolean offline = subs == null && key.isEmpty();
+                  if (offline && youtube != null) {
+                      status.setText("YouTube-ku API key venum. Key illana phone video / mp4 link mattum offline-la work aagum.");
+                      return;
+                  }
+                  final String offlineModel = OfflineAsr.modelFor(lang);
+                  if (offline && offlineModel == null) {
+                      status.setText("Indha mozhikku offline model illa. Settings-la vera mozhi choose pannunga, illana API key podunga.");
+                      return;
+                  }
                   if (!ttsReady || tts.setLanguage(new Locale("ta", "IN")) < 0) {
                       status.setText("Phone-la Tamil voice illa. Keezha 'Tamil voice settings' la Tamil install pannunga.");
                       return;
@@ -674,6 +686,11 @@ jobs:
                           List<Subs.Line> result;
                           if (subs != null) {
                               result = fromSubtitles(subs, lang);
+                          } else if (offline) {
+                              File model = OfflineAsr.ensureModel(getFilesDir(), offlineModel, this::show);
+                              List<Subs.Line> heard = OfflineAsr.recognize(video, model, this::show);
+                              show("Tamil-la maathuthu...");
+                              result = translateToTamil(heard, lang);
                           } else {
                               Gemini gemini = new Gemini(key, model);
                               result = youtube != null ? gemini.fromYoutube(youtube, this::show)
@@ -724,6 +741,10 @@ jobs:
                       }
                       result = Subs.parse(buf.toString("UTF-8"));
                   }
+                  return translateToTamil(result, lang);
+              }
+
+              private List<Subs.Line> translateToTamil(List<Subs.Line> result, String lang) throws Exception {
                   if (lang.equals("ta") || result.isEmpty()) return result;
                   Translator translator = Translation.getClient(new TranslatorOptions.Builder()
                           .setSourceLanguage(lang).setTargetLanguage("ta").build());
@@ -1119,6 +1140,50 @@ jobs:
                       try { if (in != null) in.close(); } catch (IOException ignored) { }
                   }
               }
+
+              /** Turns decoded audio of any rate into 16 kHz 16-bit mono bytes, in small pieces. */
+              static class To16k {
+                  interface Sink { void write(byte[] bytes, int length) throws Exception; }
+
+                  private final Sink sink;
+                  private double step = 1, next = 0;
+                  private long base = 0;
+                  private float last = 0;
+                  private final byte[] out = new byte[8000];
+                  private int len = 0;
+
+                  To16k(Sink sink) { this.sink = sink; }
+
+                  void rate(int from) { step = from / 16000.0; }
+
+                  /** in: mono samples between -1 and 1. */
+                  void push(float[] in, int n) throws Exception {
+                      while (true) {
+                          double pos = next - base;
+                          int j = (int) Math.floor(pos);
+                          if (j + 1 >= n) break;
+                          float a = j < 0 ? last : in[j];
+                          float b = in[j + 1];
+                          float v = a + (b - a) * (float) (pos - j);
+                          int s = Math.max(-32768, Math.min(32767, Math.round(v * 32768f)));
+                          out[len++] = (byte) s;
+                          out[len++] = (byte) (s >> 8);
+                          if (len == out.length) flush();
+                          next += step;
+                      }
+                      if (n > 0) {
+                          last = in[n - 1];
+                          base += n;
+                      }
+                  }
+
+                  void flush() throws Exception {
+                      if (len == 0) return;
+                      int n = len;
+                      len = 0;
+                      sink.write(out, n);
+                  }
+              }
           }
           END_OF_FILE
 
@@ -1290,6 +1355,249 @@ jobs:
                       v.release();
                       a.release();
                   }
+              }
+          }
+          END_OF_FILE
+
+          cat > app/src/main/java/com/tamildub/app/OfflineAsr.java <<'END_OF_FILE'
+          package com.tamildub.app;
+
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.vosk.LibVosk;
+          import org.vosk.LogLevel;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+
+          import java.io.BufferedInputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.FloatBuffer;
+          import java.nio.ShortBuffer;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+
+          /** Speech recognition on the phone (Vosk): video audio in, timed text in the video's own language out. */
+          class OfflineAsr {
+              private static final String[][] MODELS = {
+                      {"en", "vosk-model-small-en-us-0.15"},
+                      {"hi", "vosk-model-small-hi-0.22"},
+                      {"te", "vosk-model-small-te-0.42"},
+                      {"ja", "vosk-model-small-ja-0.22"},
+                      {"ko", "vosk-model-small-ko-0.22"},
+                      {"zh", "vosk-model-small-cn-0.22"},
+                      {"ar", "vosk-model-ar-mgb2-0.4"},
+              };
+
+              /** Name of the model for a language code, or null when there is none. */
+              static String modelFor(String lang) {
+                  for (String[] m : MODELS) if (m[0].equals(lang)) return m[1];
+                  return null;
+              }
+
+              /** Downloads (first time only) and unpacks the model. Returns its folder. */
+              static File ensureModel(File base, String name, Gemini.Status status) throws IOException {
+                  File root = new File(base, "vosk");
+                  root.mkdirs();
+                  File dir = new File(root, name);
+                  File done = new File(dir, ".done");
+                  if (done.exists()) return dir;
+
+                  File zip = new File(root, name + ".zip");
+                  HttpURLConnection c = (HttpURLConnection) new URL("https://alphacephei.com/vosk/models/" + name + ".zip").openConnection();
+                  c.setConnectTimeout(30000);
+                  c.setReadTimeout(60000);
+                  if (c.getResponseCode() != 200) throw new IOException("Offline model download aagala (" + c.getResponseCode() + ")");
+                  long total = c.getContentLengthLong(), got = 0, shown = -1;
+                  try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(zip)) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) {
+                          out.write(buf, 0, n);
+                          got += n;
+                          if (got / 1048576 != shown) {
+                              shown = got / 1048576;
+                              status.show("Offline model download: " + shown + (total > 0 ? " / " + total / 1048576 : "")
+                                      + " MB (mudhal thadava mattum)");
+                          }
+                      }
+                  }
+                  status.show("Model unzip aaguthu...");
+                  deleteAll(dir);
+                  String rootPath = root.getCanonicalPath() + File.separator;
+                  try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(new FileInputStream(zip)))) {
+                      for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                          File out = new File(root, e.getName());
+                          if (!out.getCanonicalPath().startsWith(rootPath)) throw new IOException("Model file sariyilla");
+                          if (e.isDirectory()) {
+                              out.mkdirs();
+                          } else {
+                              out.getParentFile().mkdirs();
+                              try (OutputStream o = new FileOutputStream(out)) {
+                                  byte[] buf = new byte[65536];
+                                  for (int n; (n = z.read(buf)) > 0; ) o.write(buf, 0, n);
+                              }
+                          }
+                      }
+                  }
+                  zip.delete();
+                  if (!dir.isDirectory()) throw new IOException("Model folder kidaikkala");
+                  new FileOutputStream(done).close();
+                  return dir;
+              }
+
+              private static void deleteAll(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteAll(k);
+                  f.delete();
+              }
+
+              /** Decodes the audio of a video file and recognizes the speech in it. */
+              static List<Subs.Line> recognize(File video, File modelDir, Gemini.Status status) throws Exception {
+                  LibVosk.setLogLevel(LogLevel.WARNINGS);
+                  List<Subs.Line> lines = new ArrayList<>();
+                  MediaExtractor ex = new MediaExtractor();
+                  MediaCodec dec = null;
+                  Model model = null;
+                  Recognizer rec = null;
+                  try {
+                      ex.setDataSource(video.getAbsolutePath());
+                      int track = -1;
+                      for (int i = 0; i < ex.getTrackCount(); i++) {
+                          String mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                          if (mime != null && mime.startsWith("audio/")) { track = i; break; }
+                      }
+                      if (track < 0) throw new IOException("Indha video-la audio illa");
+                      ex.selectTrack(track);
+                      MediaFormat format = ex.getTrackFormat(track);
+                      long durationUs = format.containsKey(MediaFormat.KEY_DURATION) ? format.getLong(MediaFormat.KEY_DURATION) : 0;
+                      int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                      int channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                      int encoding = 2; // 16-bit
+                      dec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
+                      dec.configure(format, null, null, 0);
+                      dec.start();
+
+                      status.show("Offline model load aaguthu...");
+                      model = new Model(modelDir.getAbsolutePath());
+                      final Recognizer recognizer = new Recognizer(model, 16000.0f);
+                      rec = recognizer;
+                      recognizer.setWords(true);
+                      Pcm.To16k to16k = new Pcm.To16k((bytes, n) -> {
+                          if (recognizer.acceptWaveForm(bytes, n)) take(recognizer.getResult(), lines);
+                      });
+                      to16k.rate(rate);
+
+                      MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                      boolean inputDone = false, outputDone = false;
+                      long lastShown = 0;
+                      while (!outputDone) {
+                          if (!inputDone) {
+                              int i = dec.dequeueInputBuffer(10000);
+                              if (i >= 0) {
+                                  int n = ex.readSampleData(dec.getInputBuffer(i), 0);
+                                  if (n < 0) {
+                                      dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inputDone = true;
+                                  } else {
+                                      dec.queueInputBuffer(i, 0, n, ex.getSampleTime(), 0);
+                                      ex.advance();
+                                  }
+                              }
+                          }
+                          int o = dec.dequeueOutputBuffer(info, 10000);
+                          if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              MediaFormat of = dec.getOutputFormat();
+                              rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                              channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                              encoding = of.containsKey("pcm-encoding") ? of.getInteger("pcm-encoding") : 2;
+                              to16k.rate(rate);
+                          } else if (o >= 0) {
+                              if (info.size > 0) {
+                                  ByteBuffer ob = dec.getOutputBuffer(o);
+                                  ob.order(ByteOrder.LITTLE_ENDIAN);
+                                  ob.position(info.offset);
+                                  ob.limit(info.offset + info.size);
+                                  float[] mono;
+                                  if (encoding == 4) {
+                                      FloatBuffer fb = ob.asFloatBuffer();
+                                      mono = new float[fb.remaining() / channels];
+                                      for (int k = 0; k < mono.length; k++) {
+                                          float sum = 0;
+                                          for (int c = 0; c < channels; c++) sum += fb.get();
+                                          mono[k] = sum / channels;
+                                      }
+                                  } else {
+                                      ShortBuffer sb = ob.asShortBuffer();
+                                      mono = new float[sb.remaining() / channels];
+                                      for (int k = 0; k < mono.length; k++) {
+                                          float sum = 0;
+                                          for (int c = 0; c < channels; c++) sum += sb.get() / 32768f;
+                                          mono[k] = sum / channels;
+                                      }
+                                  }
+                                  to16k.push(mono, mono.length);
+                                  long now = System.currentTimeMillis();
+                                  if (durationUs > 0 && now - lastShown > 1000) {
+                                      lastShown = now;
+                                      status.show("Offline-la ketkuthu: " + Math.min(99, info.presentationTimeUs * 100 / durationUs) + "%");
+                                  }
+                              }
+                              dec.releaseOutputBuffer(o, false);
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true;
+                          }
+                      }
+                      to16k.flush();
+                      take(recognizer.getFinalResult(), lines);
+                  } finally {
+                      if (dec != null) {
+                          try { dec.stop(); } catch (Exception ignored) { }
+                          dec.release();
+                      }
+                      ex.release();
+                      try { if (rec != null) rec.close(); } catch (Throwable ignored) { }
+                      try { if (model != null) model.close(); } catch (Throwable ignored) { }
+                  }
+                  Subs.sort(lines);
+                  return lines;
+              }
+
+              /** Turns one Vosk result into lines of at most about 7 seconds / 20 words. */
+              static void take(String json, List<Subs.Line> out) throws Exception {
+                  JSONArray words = new JSONObject(json).optJSONArray("result");
+                  if (words == null || words.length() == 0) return;
+                  StringBuilder text = new StringBuilder();
+                  long start = -1, end = 0;
+                  int count = 0;
+                  for (int i = 0; i < words.length(); i++) {
+                      JSONObject w = words.getJSONObject(i);
+                      long s = (long) (w.getDouble("start") * 1000), e = (long) (w.getDouble("end") * 1000);
+                      if (start < 0) start = s;
+                      if (text.length() > 0) text.append(' ');
+                      text.append(w.getString("word"));
+                      end = e;
+                      count++;
+                      if (e - start >= 7000 || count >= 20) {
+                          out.add(new Subs.Line(start, end, text.toString()));
+                          text.setLength(0);
+                          start = -1;
+                          count = 0;
+                      }
+                  }
+                  if (text.length() > 0) out.add(new Subs.Line(start, end, text.toString()));
               }
           }
           END_OF_FILE
